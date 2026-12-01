@@ -25,7 +25,7 @@ from pydantic import BaseModel, Field
 
 OUT_DIR = Path(__file__).parent / "output"
 MIN_LEN, MAX_LEN = 15.0, 59.0  # Shorts must be under 60s to be safe everywhere
-TARGET = "20 to 40"  # seconds; shorter clips get watched to the end more often
+TARGET = "15 to 30"  # seconds; shorter clips get watched to the end more often
 GAP = 0.35  # pauses longer than this get cut out
 MODEL = "claude-opus-5-5"
 
@@ -176,6 +176,11 @@ class Clip(BaseModel):
     mood: Literal["hype", "funny", "suspense", "emotional", "chill"] = Field(
         description="Mood of background music that fits this clip",
     )
+    tease_start: float = Field(
+        description="Start (seconds, transcript time) of the 1 to 3 second peak inside the clip "
+                    "shown first as a teaser; 0 if there is no clear peak",
+    )
+    tease_end: float = Field(description="End of that teaser window; 0 if none")
     emphasis: list[str] = Field(
         description="5 to 12 single words spoken in the clip to highlight in colour in the captions",
     )
@@ -198,7 +203,7 @@ the setup. Never open on filler like "so", "um", "anyway" or "okay so".
 - Has a payoff: a punchline, a reveal, a useful insight, or a strong opinion.
 - Ends the moment the payoff lands. No wind-down, no "anyway", no laughing it off. \
 A hard stop on the best line makes people replay it.
-- Is as short as it can be while still landing. Aim for 20 to 40 seconds.
+- Is as short as it can be while still landing. Aim for 15 to 30 seconds.
 - Starts and ends on sentence boundaries so it doesn't cut mid-word.
 Score each clip on how likely a stranger is to watch it to the end, not on how \
 interesting it is to a fan.
@@ -225,6 +230,12 @@ where the audio spikes: shouting, screaming, laughing, a big reaction. Check eve
 of those; many of the best funny and hype clips start a few seconds before the spike \
 and end right after it. Label each clip's kind.
 
+Also pick tease_start and tease_end: the 1 to 3 seconds inside the clip with the \
+funniest line, the biggest reaction, or the shocking reveal. The clip opens on those \
+seconds as a teaser, then plays from the start, so a scroller sees the payoff first \
+and stays to find out how it happened. It must not be the first 2 seconds of the clip. \
+Set both to 0 if there is no clear peak.
+
 Use only timestamps that appear in the transcript. Clips must not overlap. \
 Rank clips best first. Skip weak moments rather than padding the list."""
 
@@ -239,12 +250,17 @@ FOCUS = {
 
 
 def pick_clips(words: list[dict], count: int, loud: list[float] | None = None,
-               focus: str = "mix") -> list[Clip]:
+               focus: str = "mix", history: str = "") -> list[Clip]:
     client = anthropic.Anthropic()
     prompt = (
         f"Find up to {count} clips, ideally {TARGET} seconds and never under {MIN_LEN:.0f} "
         f"or over {MAX_LEN:.0f} seconds. {FOCUS.get(focus, FOCUS['mix'])}\n\n"
-        f"<transcript>\n{transcript_lines(words, loud=loud)}\n</transcript>"
+        + (f"<channel_history>\nThis channel's past Shorts, best to worst by how much of each "
+           f"video viewers watched on average:\n{history}\n</channel_history>\n"
+           "Work out what the best ones have in common (kind of moment, length, how they open, "
+           "the on-screen text) and favour moments like those; avoid what the worst share.\n\n"
+           if history else "")
+        + f"<transcript>\n{transcript_lines(words, loud=loud)}\n</transcript>"
     )
     print("Asking Claude for the best moments...")
     response = client.beta.messages.parse(
@@ -401,7 +417,14 @@ def hook_image(text: str, out: Path) -> tuple[Path, int] | None:
     if not lines:
         return None
     font_path = next((f for f in FONT_CANDIDATES if Path(f).exists()), None)
-    font = ImageFont.truetype(font_path, size) if font_path else ImageFont.load_default(size)
+    def load(sz):
+        return ImageFont.truetype(font_path, sz) if font_path else ImageFont.load_default(sz)
+
+    font = load(size)
+    probe = ImageDraw.Draw(Image.new("RGBA", (1, 1)))
+    while size > 40 and max(probe.textlength(l, font=font) for l in lines) + 2 * max(size // 12, 4) > 990:
+        size -= 4  # shrink until the widest line fits with a margin
+        font = load(size)
     stroke, gap = max(size // 12, 4), int(size * 0.18)
     line_h = size + gap
     height = line_h * len(lines) + stroke * 2 + 20
@@ -548,31 +571,47 @@ def speech_segments(words: list[dict], clip: Clip, gap: float = GAP, pad: float 
     return segs
 
 
+def teaser_window(clip: Clip) -> list[float] | None:
+    """The teaser as [a, b] in clip time, or None if Claude gave no usable one."""
+    a, b = clip.tease_start - clip.start, clip.tease_end - clip.start
+    dur = clip.end - clip.start
+    a, b = max(a, 0.0), min(b, dur)
+    if a < 2.0 or not 0.8 <= b - a <= 4.0:  # skip if missing, too short/long, or at the very start
+        return None
+    return [a, b]
+
+
+def build_timeline(words: list[dict], clip: Clip, cut_pauses: bool = True, tease: bool = False):
+    """Decide which pieces of the clip play, in order: optional teaser first, then the clip
+    (with pauses cut if asked). Returns (pieces, words, clip, teaser_length) with words and
+    clip re-timed so captions, zooms and effects line up. pieces is None for a plain cut."""
+    dur = clip.end - clip.start
+    main = [[0.0, dur]]
+    if cut_pauses:
+        segs = speech_segments(words, clip)
+        if segs and dur - sum(b - a for a, b in segs) >= 0.5:  # skip if there's barely any dead air
+            main = segs
+    tw = teaser_window(clip) if tease else None
+    pieces = ([tw] if tw else []) + main
+    if pieces == [[0.0, dur]]:
+        return None, words, clip, 0.0
+
+    inside = [w for w in words if w["start"] >= clip.start and w["end"] <= clip.end]
+    new_words, offset = [], 0.0
+    for a, b in pieces:
+        for w in inside:
+            s, e = w["start"] - clip.start, w["end"] - clip.start
+            if a <= s < b:
+                new_words.append({**w, "start": offset + s - a, "end": offset + min(e, b) - a})
+        offset += b - a
+    tease_len = (tw[1] - tw[0]) if tw else 0.0
+    return pieces, new_words, clip.model_copy(update={"start": 0.0, "end": offset}), tease_len
+
+
 def tighten(words: list[dict], clip: Clip):
-    """Cut the pauses: returns the kept segments plus words and a clip re-timed to match."""
-    segs = speech_segments(words, clip)
-    if not segs:
-        return None, words, clip
-    kept = sum(b - a for a, b in segs)
-    if (clip.end - clip.start) - kept < 0.5:  # almost no dead air, not worth cutting
-        return None, words, clip
-
-    def remap(t: float) -> float:
-        done = 0.0
-        for a, b in segs:
-            if t < a:
-                return done
-            if t <= b:
-                return done + (t - a)
-            done += b - a
-        return done
-
-    new_words = []
-    for w in words:
-        if w["start"] >= clip.start and w["end"] <= clip.end:
-            new_words.append({**w, "start": remap(w["start"] - clip.start),
-                              "end": remap(w["end"] - clip.start)})
-    return segs, new_words, clip.model_copy(update={"start": 0.0, "end": kept})
+    """Cut the pauses only (kept for older callers)."""
+    pieces, new_words, new_clip, _ = build_timeline(words, clip, cut_pauses=True)
+    return pieces, new_words, new_clip
 
 
 # ─── Facecam ─────────────────────────────────────────────────────────────────
@@ -655,7 +694,7 @@ def cam_preview(video: Path, cam: list[float], out: Path) -> Path:
 def render(video: Path, words: list[dict], clip: Clip, index: int, prefix: str = "",
            out: Path | None = None, style: str = "blur", watermark: str = "",
            cut_pauses: bool = True, music: bool = True, music_volume: float = 0.22,
-           sfx: bool = True, cam: list[float] | None = None) -> Path:
+           sfx: bool = True, cam: list[float] | None = None, tease: bool = False) -> Path:
     """Cut the clip to 1080x1920. blur: sharp video over a blurred fill.
     full: fill the screen, zoom, punchier colour.
     stream: facecam box (cam) on top, gameplay below."""
@@ -667,9 +706,8 @@ def render(video: Path, words: list[dict], clip: Clip, index: int, prefix: str =
     out = out or OUT_DIR / f"{tag}{index:02d}-{slug}.mp4"
     subs = out.with_suffix(".ass")
     source_clip = clip
-    segs = None
-    if cut_pauses:
-        segs, words, clip = tighten(words, clip)  # captions and zooms follow the new timing
+    # captions, zooms and effects all follow the new timing
+    segs, words, clip, tease_len = build_timeline(words, clip, cut_pauses=cut_pauses, tease=tease)
     write_captions(words, clip, subs, style=style, watermark=watermark)
 
     if segs:
@@ -694,6 +732,8 @@ def render(video: Path, words: list[dict], clip: Clip, index: int, prefix: str =
             track = random.choice(tracks)
             inputs += ["-stream_loop", "-1", "-ss", f"{random.uniform(0, 25):.1f}", "-i", str(track)]
     hits = ([("boom", 0.0)] + [("whoosh", max(t - 0.25, 0)) for t in sfx_times(words, clip)]) if sfx else []
+    if sfx and tease_len:  # whoosh as the teaser cuts back to the start of the story
+        hits = [h for h in hits if abs(h[1] - tease_len) > 1.0] + [("whoosh", max(tease_len - 0.3, 0))]
     af, mix = "", [audio]
     if track or hits:
         # mono sources: copy to both channels so speech keeps its full loudness in the mix
@@ -778,33 +818,110 @@ def render(video: Path, words: list[dict], clip: Clip, index: int, prefix: str =
 
 
 # ─── 5. Upload ───────────────────────────────────────────────────────────────
-SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
+SCOPES = ["https://www.googleapis.com/auth/youtube.upload",
+          "https://www.googleapis.com/auth/yt-analytics.readonly"]
 
 
-def youtube_client():
+def google_creds():
+    """Your saved YouTube login, refreshed. Opens a browser to log in when there is none,
+    it expired, or it is missing a permission the bot now needs (like reading stats)."""
     from google.auth.exceptions import RefreshError
     from google.auth.transport.requests import Request
     from google.oauth2.credentials import Credentials
     from google_auth_oauthlib.flow import InstalledAppFlow
-    from googleapiclient.discovery import build
 
     here = Path(__file__).parent
     token, secret = here / "token.json", here / "client_secret.json"
-    creds = Credentials.from_authorized_user_file(token, SCOPES) if token.exists() else None
+    creds = Credentials.from_authorized_user_file(token) if token.exists() else None
+    if creds and not set(SCOPES) <= set(creds.scopes or []):
+        creds = None  # older login without the stats permission: log in again once
+    if creds and not creds.valid and creds.expired and creds.refresh_token:
+        try:
+            creds.refresh(Request())
+        except RefreshError:
+            creds = None  # logins for apps in Google's "Testing" mode expire after about a week
     if not creds or not creds.valid:
-        if creds and creds.expired and creds.refresh_token:
-            try:
-                creds.refresh(Request())
-            except RefreshError:
-                # Logins for apps in Google's "Testing" mode expire after about a week.
-                creds = None
-        if not creds or not creds.valid:
-            if not secret.exists():
-                raise ClipperError("Missing client_secret.json. See README, step 'YouTube setup'.")
-            creds = InstalledAppFlow.from_client_secrets_file(secret, SCOPES).run_local_server(port=0)
-        token.write_text(creds.to_json())
+        if not secret.exists():
+            raise ClipperError("Missing client_secret.json. See README, step 'YouTube setup'.")
+        creds = InstalledAppFlow.from_client_secrets_file(secret, SCOPES).run_local_server(port=0)
+    token.write_text(creds.to_json())
+    return creds
+
+
+def youtube_client():
+    from googleapiclient.discovery import build
+
     # 5-minute network timeout instead of the library's 60 seconds, for slow upload speeds
-    return build("youtube", "v3", http=authorized_http(creds))
+    return build("youtube", "v3", http=authorized_http(google_creds()))
+
+
+# ─── 6. Learn from your channel ──────────────────────────────────────────────
+def video_id(url: str) -> str:
+    return url.rstrip("/").split("/")[-1].split("?")[0]
+
+
+def fetch_stats(analytics=None) -> int:
+    """Pull views and average % watched for every Short the bot posted, and save them on
+    each clip. Returns how many clips got numbers. YouTube's numbers lag a day or two."""
+    from datetime import date
+
+    from googleapiclient.discovery import build
+
+    manifests = sorted(OUT_DIR.glob("*.clips.json"))
+    posted = {}
+    for m in manifests:
+        for e in json.loads(m.read_text()):
+            if e.get("url"):
+                posted[video_id(e["url"])] = m
+    if not posted:
+        return 0
+    if analytics is None:
+        analytics = build("youtubeAnalytics", "v2", http=authorized_http(google_creds()))
+    rows = {}
+    ids = list(posted)
+    for i in range(0, len(ids), 200):
+        resp = analytics.reports().query(
+            ids="channel==MINE", startDate="2020-01-01", endDate=date.today().isoformat(),
+            metrics="views,averageViewPercentage,averageViewDuration,likes,subscribersGained",
+            dimensions="video", filters="video==" + ",".join(ids[i:i + 200]), maxResults=200,
+        ).execute()
+        names = [h["name"] for h in resp.get("columnHeaders", [])]
+        for r in resp.get("rows", []) or []:
+            row = dict(zip(names, r))
+            rows[row["video"]] = row
+    today = date.today().isoformat()
+    for m in set(posted.values()):
+        entries = json.loads(m.read_text())
+        for e in entries:
+            row = rows.get(video_id(e.get("url", "")))
+            if row:
+                e["stats"] = {"views": int(row["views"]),
+                              "watched": round(float(row["averageViewPercentage"]), 1),
+                              "likes": int(row["likes"]), "subs": int(row["subscribersGained"]),
+                              "updated": today}
+        m.write_text(json.dumps(entries, indent=2))
+    return len(rows)
+
+
+def performance_notes(min_views: int = 50, each: int = 6) -> str:
+    """Your best and worst Shorts by how much viewers watched, written for Claude."""
+    done = []
+    for m in OUT_DIR.glob("*.clips.json"):
+        for e in json.loads(m.read_text()):
+            st = e.get("stats") or {}
+            if st.get("views", 0) >= min_views:
+                done.append(e)
+    if len(done) < 4:  # too little data to learn from yet
+        return ""
+    done.sort(key=lambda e: e["stats"]["watched"], reverse=True)
+    picks = done if len(done) <= each * 2 else done[:each] + done[-each:]
+
+    def line(e):
+        st = e["stats"]
+        return (f"- {st['watched']:.0f}% watched, {st['views']} views | {e.get('kind', '?')} | "
+                f"{e['end'] - e['start']:.0f}s | on-screen: \"{e.get('overlay', '')}\" | "
+                f"opens with: \"{e.get('hook', '')}\"")
+    return "\n".join(line(e) for e in picks)
 
 
 def authorized_http(creds):
@@ -851,13 +968,15 @@ def clip_from_entry(entry: dict) -> Clip:
     data.setdefault("emphasis", [])
     data.setdefault("mood", "hype")
     data.setdefault("kind", "story")
+    data.setdefault("tease_start", 0.0)
+    data.setdefault("tease_end", 0.0)
     return Clip(**data)
 
 
 def make_clips(source: str, count: int, whisper: str, log=print,
                style: str = "full", watermark: str = "", cut_pauses: bool = True,
                music: bool = True, music_volume: float = 0.22, sfx: bool = True,
-               focus: str = "mix", progress=None) -> Path:
+               focus: str = "mix", progress=None, tease: bool = True) -> Path:
     """Fetch, transcribe, pick and render. Returns the path of the clips list."""
     cam = None
     log("Getting the video...")
@@ -869,7 +988,10 @@ def make_clips(source: str, count: int, whisper: str, log=print,
     log("Listening for laughs, yelling and big reactions...")
     loud = loudness(video)
     log("Asking Claude for the best moments...")
-    clips = pick_clips(words, count, loud=loud, focus=focus)
+    history = performance_notes()
+    if history:
+        log("Using what worked on your channel so far...")
+    clips = pick_clips(words, count, loud=loud, focus=focus, history=history)
     if not clips:
         raise ClipperError("Claude found no clips worth posting in this video.")
 
@@ -886,10 +1008,11 @@ def make_clips(source: str, count: int, whisper: str, log=print,
         log(f"Cutting clip {i} of {len(clips)}: {clip.title}")
         path = render(video, words, clip, i, prefix=stem, style=style, watermark=watermark,
                       cut_pauses=cut_pauses, music=music, music_volume=music_volume, sfx=sfx,
-                      cam=cam)
+                      cam=cam, tease=tease)
         results.append({**clip.model_dump(), "file": str(path), "source": str(video),
                         "style": style, "watermark": watermark, "cut_pauses": cut_pauses,
-                        "music": music, "music_volume": music_volume, "sfx": sfx, "cam": cam})
+                        "music": music, "music_volume": music_volume, "sfx": sfx, "cam": cam,
+                        "tease": tease})
 
     manifest = OUT_DIR / f"{stem}.clips.json"
     manifest.write_text(json.dumps(results, indent=2))
@@ -941,11 +1064,17 @@ def main() -> None:
     p.add_argument("--style", default="full", choices=list(STYLES), help="full (zooms, glowing words) or blur")
     p.add_argument("--no-music", action="store_true", help="No background music")
     p.add_argument("--no-sfx", action="store_true", help="No sound effects")
+    p.add_argument("--no-tease", action="store_true", help="Don't open on the punchline")
+    p.add_argument("--stats", action="store_true", help="Refresh YouTube stats for posted clips and exit")
     p.add_argument("--keep-pauses", action="store_true", help="Don't cut out pauses")
     p.add_argument("--watermark", default="", help="Small channel name under the captions, full style only")
     p.add_argument("--credit", default="", help='Credit line, e.g. "Clipped from @creator with permission"')
     args = p.parse_args()
 
+    if args.stats:
+        print(f"Updated stats for {fetch_stats()} clips.")
+        print(performance_notes() or "Not enough data yet (need 4+ Shorts with 50+ views).")
+        return
     if args.upload_existing:
         upload_existing(Path(args.upload_existing).expanduser(), args.privacy, args.credit)
         return
@@ -955,7 +1084,7 @@ def main() -> None:
     try:
         manifest = make_clips(args.source, args.count, args.whisper, style=args.style, watermark=args.watermark,
                               cut_pauses=not args.keep_pauses, music=not args.no_music,
-                              sfx=not args.no_sfx, focus=args.focus)
+                              sfx=not args.no_sfx, focus=args.focus, tease=not args.no_tease)
     except ClipperError as e:
         sys.exit(str(e))
     entries = json.loads(manifest.read_text())

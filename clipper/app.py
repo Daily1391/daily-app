@@ -72,6 +72,21 @@ with st.sidebar:
         st.warning("YouTube not set up. Add client_secret.json to the clipper folder.")
 
     st.divider()
+    st.subheader("Channel stats")
+    if st.button("Refresh YouTube stats", help="Views and % watched for Shorts posted with Clipper"):
+        try:
+            with st.spinner("Asking YouTube..."):
+                n = clipper.fetch_stats()
+            st.success(f"Updated {n} clips. Claude uses these next time you make clips."
+                       if n else "No stats yet. YouTube takes a day or two after posting.")
+        except Exception as e:
+            msg = str(e)
+            if "accessNotConfigured" in msg or "has not been used" in msg or "disabled" in msg:
+                st.error("Turn on 'YouTube Analytics API' in Google Cloud (search it, click Enable), "
+                         "wait a minute, then try again.")
+            else:
+                st.error(f"Couldn't get stats: {e}")
+    st.divider()
     st.subheader("Music")
     for mood in clipper.MOODS:
         (clipper.MUSIC_DIR / mood).mkdir(parents=True, exist_ok=True)
@@ -113,6 +128,8 @@ with make_tab:
     watermark = c4.text_input("Watermark (your channel name)", settings.get("watermark", ""),
                               disabled=style != "full", help="Small text under the captions")
     cut_pauses = st.checkbox("Cut out pauses (keeps people watching)", value=settings.get("cut_pauses", True))
+    tease = st.checkbox("Open on the punchline (shows the best 1 to 3 seconds first)",
+                        value=settings.get("tease", True))
     c5, c6, c7 = st.columns(3)
     music = c5.checkbox("Background music", value=settings.get("music", True),
                         help="Picks a track from your music folder that fits the clip's mood")
@@ -138,7 +155,7 @@ with make_tab:
 
             with st.status("Working… a long video can take 10 to 20 minutes.", expanded=True) as status:
                 try:
-                    save_settings(style=style, watermark=watermark, cut_pauses=cut_pauses,
+                    save_settings(style=style, watermark=watermark, cut_pauses=cut_pauses, tease=tease,
                                   music=music, music_volume=music_volume, sfx=sfx, focus=focus)
                     bars = {}
 
@@ -151,7 +168,7 @@ with make_tab:
                         source, count, "base" if speed == "Fast" else "small", log=st.write,
                         style=style, watermark=watermark, cut_pauses=cut_pauses,
                         music=music, music_volume=VOLUMES[music_volume], sfx=sfx, focus=focus,
-                        progress=transcribe_progress,
+                        progress=transcribe_progress, tease=tease,
                     )
                 except Exception as e:  # show any failure in the page, not a crash
                     status.update(label="Something went wrong", state="error", expanded=True)
@@ -209,7 +226,7 @@ with clips_tab:
                     clipper.render(src, words, clipper.clip_from_entry(e), i + 1, out=tmp, style="stream",
                                    watermark=e.get("watermark", ""), cut_pauses=e.get("cut_pauses", False),
                                    music=e.get("music", False), music_volume=e.get("music_volume", 0.22),
-                                   sfx=e.get("sfx", False), cam=box)
+                                   sfx=e.get("sfx", False), cam=box, tease=e.get("tease", False))
                     tmp.replace(path)
                     manifest.write_text(json.dumps(entries, indent=2))
                     bar.progress(n / len(todo), text=f"Re-cut {n} of {len(todo)}")
@@ -230,6 +247,12 @@ with clips_tab:
                     st.video(str(path))
                 else:
                     st.warning("Video file missing")
+                stats = entry.get("stats")
+                if stats:
+                    views = stats["views"]
+                    shown = f"{views / 1000:.1f}k" if views >= 1000 else str(views)
+                    st.markdown(f"**{shown} views · {stats['watched']:.0f}% watched** · "
+                                f"{stats['likes']} likes · +{stats['subs']} subs")
                 kind = entry.get("kind", "").capitalize()
                 st.caption(f"{kind + ' · ' if kind else ''}Score {entry['score']}/10 · "
                            f"{entry['end'] - entry['start']:.0f}s · {entry['reason']}")
@@ -256,7 +279,8 @@ with clips_tab:
                                                music=entry.get("music", False),
                                                music_volume=entry.get("music_volume", 0.22),
                                                sfx=entry.get("sfx", False),
-                                               cam=entry.get("cam"))
+                                               cam=entry.get("cam"),
+                                               tease=entry.get("tease", False))
                                 tmp.replace(path)
                                 manifest.write_text(json.dumps(entries, indent=2))
                             st.rerun()
