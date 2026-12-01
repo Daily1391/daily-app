@@ -256,6 +256,28 @@ with clips_tab:
                 kind = entry.get("kind", "").capitalize()
                 st.caption(f"{kind + ' · ' if kind else ''}Score {entry['score']}/10 · "
                            f"{entry['end'] - entry['start']:.0f}s · {entry['reason']}")
+
+                # Your taste: ratings and reasons go to Claude next time you make clips
+                rating = entry.get("rating", 0)
+                r1, r2, r3 = st.columns([1, 1, 3])
+                up = r1.button("👍", key=f"up{chosen}{i}", type="primary" if rating == 1 else "secondary",
+                               help="Funny / worth posting. Claude will look for more like this.")
+                down = r2.button("👎", key=f"dn{chosen}{i}", type="primary" if rating == -1 else "secondary",
+                                 help="Not funny / not worth it. Claude will avoid moments like this.")
+                if rating:
+                    r3.caption("You liked this" if rating == 1 else "You passed on this")
+                if up or down:
+                    new = 1 if up else -1
+                    entry["rating"] = 0 if rating == new else new  # click again to clear
+                    manifest.write_text(json.dumps(entries, indent=2))
+                    st.rerun()
+                if rating:
+                    note = st.text_input("Why? (optional, helps Claude most)", entry.get("rating_note", ""),
+                                         key=f"why{chosen}{i}",
+                                         placeholder="e.g. the pause before the line is what makes it")
+                    if note != entry.get("rating_note", ""):
+                        entry["rating_note"] = note
+                        manifest.write_text(json.dumps(entries, indent=2))
                 if entry.get("url"):
                     st.markdown(f"**{entry['title']}**")
                     st.success(f"Posted: {entry['url']}")

@@ -250,7 +250,7 @@ FOCUS = {
 
 
 def pick_clips(words: list[dict], count: int, loud: list[float] | None = None,
-               focus: str = "mix", history: str = "") -> list[Clip]:
+               focus: str = "mix", history: str = "", taste: str = "") -> list[Clip]:
     client = anthropic.Anthropic()
     prompt = (
         f"Find up to {count} clips, ideally {TARGET} seconds and never under {MIN_LEN:.0f} "
@@ -260,6 +260,11 @@ def pick_clips(words: list[dict], count: int, loud: list[float] | None = None,
            "Work out what the best ones have in common (kind of moment, length, how they open, "
            "the on-screen text) and favour moments like those; avoid what the worst share.\n\n"
            if history else "")
+        + (f"<your_taste>\nThe person running this channel rated clips you picked before. "
+           f"Their sense of what is funny and worth posting is the standard to meet:\n{taste}\n"
+           "</your_taste>\nWork out what the liked clips share and what the disliked ones got "
+           "wrong (their reasons matter most), then pick moments they would like.\n\n"
+           if taste else "")
         + f"<transcript>\n{transcript_lines(words, loud=loud)}\n</transcript>"
     )
     print("Asking Claude for the best moments...")
@@ -903,6 +908,42 @@ def fetch_stats(analytics=None) -> int:
     return len(rows)
 
 
+def clip_words(entry: dict, limit: int = 400) -> str:
+    """What was actually said in a clip, from the saved transcript of its source video."""
+    src = entry.get("source")
+    if not src:
+        return ""
+    cache = OUT_DIR / f"{Path(src).stem}.words.json"
+    if not cache.exists():
+        return ""
+    words = json.loads(cache.read_text())
+    text = " ".join(w["text"] for w in words if entry["start"] <= w["start"] <= entry["end"])
+    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "..."
+
+
+def taste_notes(each: int = 8) -> str:
+    """Clips you rated, newest first, with what was said and your reason, written for Claude."""
+    rated = []
+    for m in sorted(OUT_DIR.glob("*.clips.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+        rated += [e for e in json.loads(m.read_text()) if e.get("rating") in (1, -1)]
+    liked = [e for e in rated if e["rating"] == 1][:each]
+    disliked = [e for e in rated if e["rating"] == -1][:each]
+    if not liked and not disliked:
+        return ""
+
+    def block(e):
+        note = f"\n  Their reason: {e['rating_note']}" if e.get("rating_note") else ""
+        said = clip_words(e)
+        return (f"- {e.get('kind', '?')}, {e['end'] - e['start']:.0f}s, on-screen \"{e.get('overlay', '')}\""
+                + (f"\n  What was said: \"{said}\"" if said else "") + note)
+    parts = []
+    if liked:
+        parts.append("LIKED:\n" + "\n".join(block(e) for e in liked))
+    if disliked:
+        parts.append("DISLIKED:\n" + "\n".join(block(e) for e in disliked))
+    return "\n\n".join(parts)
+
+
 def performance_notes(min_views: int = 50, each: int = 6) -> str:
     """Your best and worst Shorts by how much viewers watched, written for Claude."""
     done = []
@@ -991,7 +1032,10 @@ def make_clips(source: str, count: int, whisper: str, log=print,
     history = performance_notes()
     if history:
         log("Using what worked on your channel so far...")
-    clips = pick_clips(words, count, loud=loud, focus=focus, history=history)
+    taste = taste_notes()
+    if taste:
+        log("Using your 👍 and 👎 ratings...")
+    clips = pick_clips(words, count, loud=loud, focus=focus, history=history, taste=taste)
     if not clips:
         raise ClipperError("Claude found no clips worth posting in this video.")
 
