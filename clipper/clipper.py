@@ -133,9 +133,23 @@ def loudness(video: Path) -> list[float]:
     return levels
 
 
+def sentences(words: list[dict], max_words: int = 30) -> list[tuple[int, int]]:
+    """Split words into sentences as (first index, last index). A sentence ends at . ? or !,
+    at a pause longer than 0.8s, or after max_words for run-on talking."""
+    spans, start = [], 0
+    for i, w in enumerate(words):
+        last = i == len(words) - 1
+        ends = w["text"].rstrip("\"')").endswith((".", "?", "!", "…"))
+        pause = not last and words[i + 1]["start"] - w["end"] > 0.8
+        if last or ends or pause or i - start + 1 >= max_words:
+            spans.append((start, i))
+            start = i + 1
+    return spans
+
+
 def transcript_lines(words: list[dict], chunk: int = 12, loud: list[float] | None = None) -> str:
-    """Group words into timestamped lines Claude can read: [12.3-16.1] text
-    Lines where the audio spikes get a [LOUD] or [VERY LOUD] tag."""
+    """One sentence per line, so every timestamp Claude can pick is a sentence boundary:
+    [12.3-16.1] text   Lines where the audio spikes get a [LOUD] or [VERY LOUD] tag."""
     marks: dict[int, str] = {}
     if loud and len(loud) > 30:
         ordered = sorted(loud)
@@ -149,8 +163,8 @@ def transcript_lines(words: list[dict], chunk: int = 12, loud: list[float] | Non
             elif db >= p85:
                 marks.setdefault(sec, " [LOUD]")
     lines = []
-    for i in range(0, len(words), chunk):
-        part = words[i : i + chunk]
+    for a, b in sentences(words):
+        part = words[a : b + 1]
         text = " ".join(w["text"] for w in part)
         secs = range(int(part[0]["start"]), int(part[-1]["end"]) + 1)
         tags = [marks[t] for t in secs if t in marks]
@@ -283,7 +297,7 @@ def pick_clips(words: list[dict], count: int, loud: list[float] | None = None,
 
     clips, taken = [], []
     for c in sorted(response.parsed_output.clips, key=lambda c: -c.score):
-        c.end = min(c.end, c.start + MAX_LEN)
+        c = snap_clip(c, words)
         if c.end - c.start < MIN_LEN:
             continue
         if any(c.start < e and s < c.end for s, e in taken):
@@ -576,6 +590,47 @@ def speech_segments(words: list[dict], clip: Clip, gap: float = GAP, pad: float 
     return segs
 
 
+TAIL = 0.35  # a beat after the last word so it isn't clipped
+
+
+def snap_clip(clip: Clip, words: list[dict]) -> Clip:
+    """Move the start back to the start of its sentence and the end forward to the end of the
+    sentence the payoff is in, so a clip never starts or stops mid-sentence. Snaps the teaser
+    to one whole sentence too. Safe to run more than once."""
+    spans = sentences(words)
+    if not spans:
+        return clip
+
+    def span_at(t: float):
+        for a, b in spans:  # the sentence being spoken at time t, or the next one to start
+            if words[b]["end"] >= t:
+                return a, b
+        return spans[-1]
+
+    a, _ = span_at(clip.start + 0.05)
+    start = max(words[a]["start"] - 0.1, 0.0)
+    # the sentence the chosen end falls in; if the end lands in a gap, the one just before it
+    _, b = span_at(clip.end - 0.3)
+    if words[b]["start"] > clip.end + 0.3:
+        earlier = [sp for sp in spans if words[sp[1]]["end"] <= clip.end + 0.3]
+        b = earlier[-1][1] if earlier else b
+    # too long? end on the last whole sentence that fits
+    if words[b]["end"] + TAIL - start > MAX_LEN:
+        fits = [sp for sp in spans if words[sp[0]]["start"] >= start - 0.2
+                and words[sp[1]]["end"] + TAIL - start <= MAX_LEN]
+        if fits:
+            b = fits[-1][1]
+    end = max(words[b]["end"] + TAIL, start + 1.0)
+    update = {"start": round(start, 2), "end": round(end, 2)}
+
+    if clip.tease_end > clip.tease_start > 0:
+        ta, tb = span_at(clip.tease_start + 0.05)
+        t0, t1 = max(words[ta]["start"] - 0.05, start), words[tb]["end"] + 0.15
+        ok = 0.8 <= t1 - t0 <= 4.0 and t0 - start >= 2.0 and t1 <= end
+        update.update(tease_start=round(t0, 2) if ok else 0.0, tease_end=round(t1, 2) if ok else 0.0)
+    return clip.model_copy(update=update)
+
+
 def teaser_window(clip: Clip) -> list[float] | None:
     """The teaser as [a, b] in clip time, or None if Claude gave no usable one."""
     a, b = clip.tease_start - clip.start, clip.tease_end - clip.start
@@ -595,6 +650,7 @@ def build_timeline(words: list[dict], clip: Clip, cut_pauses: bool = True, tease
     if cut_pauses:
         segs = speech_segments(words, clip)
         if segs and dur - sum(b - a for a, b in segs) >= 0.5:  # skip if there's barely any dead air
+            segs[-1][1] = dur  # keep the beat after the last word
             main = segs
     tw = teaser_window(clip) if tease else None
     pieces = ([tw] if tw else []) + main
@@ -710,6 +766,7 @@ def render(video: Path, words: list[dict], clip: Clip, index: int, prefix: str =
     tag = f"{prefix}-" if prefix else ""
     out = out or OUT_DIR / f"{tag}{index:02d}-{slug}.mp4"
     subs = out.with_suffix(".ass")
+    clip = snap_clip(clip, words)  # whole sentences, also for clips made before this existed
     source_clip = clip
     # captions, zooms and effects all follow the new timing
     segs, words, clip, tease_len = build_timeline(words, clip, cut_pauses=cut_pauses, tease=tease)

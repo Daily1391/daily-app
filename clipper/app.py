@@ -128,8 +128,8 @@ with make_tab:
     watermark = c4.text_input("Watermark (your channel name)", settings.get("watermark", ""),
                               disabled=style != "full", help="Small text under the captions")
     cut_pauses = st.checkbox("Cut out pauses (keeps people watching)", value=settings.get("cut_pauses", True))
-    tease = st.checkbox("Open on the punchline (shows the best 1 to 3 seconds first)",
-                        value=settings.get("tease", True))
+    tease = st.checkbox("Open on the punchline (plays the key sentence first, then the clip)",
+                        value=settings.get("tease_v2", False))
     c5, c6, c7 = st.columns(3)
     music = c5.checkbox("Background music", value=settings.get("music", True),
                         help="Picks a track from your music folder that fits the clip's mood")
@@ -155,7 +155,7 @@ with make_tab:
 
             with st.status("Working… a long video can take 10 to 20 minutes.", expanded=True) as status:
                 try:
-                    save_settings(style=style, watermark=watermark, cut_pauses=cut_pauses, tease=tease,
+                    save_settings(style=style, watermark=watermark, cut_pauses=cut_pauses, tease_v2=tease,
                                   music=music, music_volume=music_volume, sfx=sfx, focus=focus)
                     bars = {}
 
